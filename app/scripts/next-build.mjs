@@ -40,6 +40,10 @@ const shouldPark = process.env.NEXT_OUTPUT === "export";
 // Next.js, so this survives the static export as a constant string.
 process.env.NEXT_PUBLIC_HAS_SERVER_BACKEND = shouldPark ? "false" : "true";
 
+// A per-build id, so the browser's dashboard cache (src/lib/storage/
+// dashboard-cache.ts) never reads an entry written by a different build.
+process.env.NEXT_PUBLIC_GNUDASH_BUILD_ID ||= String(Date.now());
+
 let parked = false;
 if (shouldPark && existsSync(API_DIR)) {
   moveDir(API_DIR, PARKED_DIR);

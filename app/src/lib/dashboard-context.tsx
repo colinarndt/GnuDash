@@ -23,6 +23,10 @@ import {
   fetchServerBookMeta,
   type ServerBookMeta,
 } from "@/lib/storage/server-book";
+import {
+  indexedDbDashboardCache as dashboardCache,
+  loadServerBookDashboard,
+} from "@/lib/storage/dashboard-cache";
 
 const STORAGE_KEY = "gnucash-dashboard-data";
 // Bumped to v15 when the Postgres backend landed (#48) — the new `backend`
@@ -172,6 +176,9 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   const clientRef = useRef<GnuCashWorkerClient | null>(null);
   const [serverBookMode, setServerBookMode] = useState<"unknown" | "on" | "off">("unknown");
   const serverBookEtagRef = useRef<string | null>(null);
+  // Settles once the synced book is open in the worker (it may open in the
+  // background after a cached dashboard is shown).
+  const bookReadyRef = useRef<Promise<void>>(Promise.resolve());
   // Connection used by the currently-open Postgres book. Held in a ref, not
   // state, so reuploadPostgresBook can see the freshly-set value synchronously
   // even if React hasn't yet scheduled a re-render after openPostgresBook.
@@ -185,46 +192,82 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   }
 
   /**
-   * Open the server's synced book read-only. Reuses the OPFS copy when its
-   * ETag still matches, so a reload doesn't download the book again.
+   * Open the server's synced book in the worker. Reuses the OPFS copy when
+   * its ETag still matches, so a reload doesn't download the book again.
+   * Returns the ETag of the book that was opened.
+   */
+  async function openServerBookInWorker(meta: Extract<ServerBookMeta, { available: true }>) {
+    const client = getClient();
+    await client.waitForReady();
+    let opened = false;
+    try {
+      if (meta.etag && localStorage.getItem(SERVER_BOOK_ETAG_KEY) === meta.etag) {
+        opened = await client.openFromOPFS(false);
+      }
+    } catch {
+      opened = false;
+    }
+    if (opened) return meta.etag;
+    const fetched = await fetchServerBookFile();
+    await client.openFile(fetched.file, false);
+    try {
+      localStorage.setItem(SERVER_BOOK_ETAG_KEY, fetched.etag);
+    } catch {
+      // storage unavailable: we just download again next time
+    }
+    return fetched.etag;
+  }
+
+  /**
+   * Show the server's synced book read-only. When the cached dashboard was
+   * computed from this same book, show it at once and open the book in the
+   * background (still needed to switch currency or export); otherwise
+   * compute it, which takes a few seconds on a phone.
    */
   async function loadServerBook(meta: Extract<ServerBookMeta, { available: true }>) {
     setIsLoading(true);
     setError(null);
+    // Don't start a second open while a background one is still running.
+    await bookReadyRef.current.catch(() => {});
     try {
-      const client = getClient();
-      await client.waitForReady();
-      let etag = meta.etag;
-      let opened = false;
-      try {
-        if (etag && localStorage.getItem(SERVER_BOOK_ETAG_KEY) === etag) {
-          opened = await client.openFromOPFS(false);
-        }
-      } catch {
-        opened = false;
+      const { fromCache, ready } = await loadServerBookDashboard({
+        etag: meta.etag,
+        readCache: () => dashboardCache.get(),
+        openBook: () => openServerBookInWorker(meta),
+        compute: () => getClient().getFullDashboardData(),
+        show: (dashboardData, etag) => {
+          setData(dashboardData);
+          serverBookEtagRef.current = etag;
+          // "Loaded" shows when the book itself was last saved, not when this
+          // tab fetched it -- that is the date that tells you how fresh it is.
+          setUploadedAt(meta.modified);
+          setIsWritable(false);
+          setIsXmlSource(false);
+          setBackend("local");
+          setPostgresBookId(null);
+          setPostgresSchemaOverride(null);
+          sessionStorage.setItem(WRITABLE_KEY, "false");
+          sessionStorage.setItem(BACKEND_KEY, "local");
+        },
+        save: (entry) => {
+          // Storing clones ~15 MB on the main thread; let the dashboard paint first.
+          setTimeout(() => {
+            dashboardCache.put(entry).catch(() => {
+              // no IndexedDB (private mode, quota): the next load recomputes
+            });
+          }, 1000);
+        },
+      });
+      // setCurrency and exportFile wait on this before using the worker.
+      bookReadyRef.current = ready;
+      if (fromCache) {
+        setIsLoading(false);
+        ready.catch((err) => {
+          console.warn("GnuDash: opening the synced book in the background failed", err);
+        });
+      } else {
+        await ready;
       }
-      if (!opened) {
-        const fetched = await fetchServerBookFile();
-        await client.openFile(fetched.file, false);
-        etag = fetched.etag;
-        try {
-          localStorage.setItem(SERVER_BOOK_ETAG_KEY, etag);
-        } catch {
-          // storage unavailable: we just download again next time
-        }
-      }
-      setData(await client.getFullDashboardData());
-      serverBookEtagRef.current = etag;
-      // "Loaded" shows when the book itself was last saved, not when this
-      // tab fetched it -- that is the date that tells you how fresh it is.
-      setUploadedAt(meta.modified);
-      setIsWritable(false);
-      setIsXmlSource(false);
-      setBackend("local");
-      setPostgresBookId(null);
-      setPostgresSchemaOverride(null);
-      sessionStorage.setItem(WRITABLE_KEY, "false");
-      sessionStorage.setItem(BACKEND_KEY, "local");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't load the synced book");
     } finally {
@@ -342,9 +385,12 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Persist to sessionStorage when data changes (fast restore cache)
+  // Persist to sessionStorage when data changes (fast restore cache).
+  // Not for the synced server book: it has its own IndexedDB cache, and its
+  // dashboard is usually over sessionStorage's quota, so stringifying it
+  // here would only cost time.
   useEffect(() => {
-    if (data) {
+    if (data && serverBookMode !== "on") {
       try {
         sessionStorage.setItem(STORAGE_KEY, JSON.stringify(data));
         sessionStorage.setItem(VERSION_KEY, STORAGE_VERSION);
@@ -352,7 +398,7 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         // ignore quota errors
       }
     }
-  }, [data]);
+  }, [data, serverBookMode]);
 
   // Keep an open tab current with the synced book: check on focus and every
   // few minutes, and reload when the file on the server has changed.
@@ -882,12 +928,14 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
   }
 
   async function setCurrencyFn(currencyGuid: string) {
+    await bookReadyRef.current;
     const client = getClient();
     const dashboardData = await client.setCurrency(currencyGuid);
     setData(dashboardData);
   }
 
   async function exportFile() {
+    await bookReadyRef.current;
     const client = getClient();
     const buffer = await client.exportDatabase();
     const blob = new Blob([buffer], { type: "application/x-sqlite3" });
